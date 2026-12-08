@@ -37,7 +37,7 @@ WebDesk 是一个基于 Python、FastAPI、Paramiko 的单文件运维工作台�
 | Web 桌面 | 文件窗口、桌面项目、开始菜单、文本编辑、目录终端 | 浏览器内完成日常设备操作 |
 | 文件管理 | 读写、新建、重命名、复制移动、冲突处理、回收站、ZIP/TAR.GZ | 整理远端文件、日志、程序及数据 |
 | 网络传输 | 普通、流式、分片、批量下载、任务进度、取消、恢复检查、校验、HTTP 直传及 SSH/SFTP 等回退 | 大文件、数据集、设备间文件交换 |
-| SSH 终端 | WebSocket、窗口调整、tmux、日志查找和代理回退 | 命令行开发与现场调试 |
+| SSH 终端 | WebSocket、窗口调整、tmux、日志查找；服务器只允许 exec、不给交互 shell 时自动部署远端 agent 拿回交互终端 | 命令行开发与现场调试 |
 | 串口工具 | 本机/SSH 远端串口扫描、波特率检测、串口终端、日志复制和保存 | 串口控制台、启动日志、无网络设备 |
 | 串口文件传输 | 一键安装 Shell 传输底座、上传、`wdcat` 下载、分块压缩/编码、校验及缺块补传 | 无 SFTP、无 IP 网络、仅可登录串口 Shell 的开发板 |
 | RAW/YUV 图像分析 | 本机/远端 RAW、YUV、Bayer 数据预览、参数猜测及诊断 | 相机、ISP、图像算法联调 |
@@ -227,6 +227,42 @@ WebDesk 运行机 → 第 1 级跳板 → 第 2 级跳板 → 最终目标 SSH
 - 退出前确认是否需要保留远端任务，关闭不再使用的终端和 SSH 会话。
 
 部分终端回退路径会部署远端辅助程序，原版网络代理及连接自动化也可能改变目标状态。只对获授权设备使用，生产环境应先验证。
+
+### 只允许 exec 的板子：自动部署 agent 换取交互终端
+
+不少板子（或加固过的 SSH 服务）不给交互式 shell：`ForceCommand` 限制、只允许 `exec` 通道、没有 PTY、登录 shell 一起就退出。这种情况下普通的 `ssh` 客户端只能一条一条执行命令，没有提示符、全屏程序也跑不了。
+
+WebDesk 遇到这类设备会**自动降级并补回交互能力**，按下面的顺序尝试后端，前一个失败才走下一个：
+
+| 顺序 | 后端 | 做法 |
+| --- | --- | --- |
+| 1 | 原生 shell | 正常 PTY 交互，绝大多数设备走这条 |
+| 2 | 自动端口 agent | 把一个小型 Python agent 传到板子 `/tmp/.webdesk_port_agent_<哈希>.py`（优先用 SFTP 写入，SFTP 被禁时改用 inline base64 启动），agent 在板子上监听一个 TCP 端口，收到带 token 的连接后自己 fork 一个 PTY 运行 shell；WebDesk 把这个端口经 SSH 通道接回浏览器 |
+| 3 | exec/stdio agent | 换一个 Python agent，通过 exec 通道拉起，PTY 在 agent 内部创建，数据走该通道 stdio 帧协议，收到 `__WEBDESKTOP_EXEC_AGENT_READY_V1__` 就绪标记后开始交互。板子上有 root 时会把 PTY 放进私有 devpts 实例，避免被 `wall`/`write` 的广播刷屏 |
+| 4 | 外部代理模式 | 仅在显式设置 `WEB_DESKTOP_EXTERNAL_AGENT_MODE=prefer` 或 `fallback` 时参与 |
+| 5 | 纯 exec | 最后兜底：逐条执行命令，没有真 PTY，全屏程序、Ctrl+C、窗口大小调整会受限 |
+
+也就是说：**板子只支持 ssh 远程执行命令、不支持 ssh 交互，WebDesk 仍然能给出一个可用的交互终端**，代价是它要在板子上部署一个临时辅助程序。
+
+相关参数（都有默认值，通常不用动）：
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `WEB_DESKTOP_AUTO_PORT_AGENT` | `1` | 启用自动端口 agent |
+| `WEB_DESKTOP_TERMINAL_EXEC_AGENT` | `1` | 启用 exec/stdio agent |
+| `WEB_DESKTOP_AUTO_PORT_AGENT_BIND` | `0.0.0.0` | 端口 agent 在板子上的监听地址 |
+| `WEB_DESKTOP_AUTO_PORT_AGENT_CONNECT_HOST` | 空 | 回连板子时使用的主机（NAT/多网卡时用） |
+| `WEB_DESKTOP_AUTO_PORT_AGENT_CONNECT_TIMEOUT` | `6` 秒 | 连接 agent 端口的超时 |
+| `WEB_DESKTOP_AUTO_PORT_AGENT_IDLE` | `30` 秒 | agent 空闲多久自行回收 |
+| `WEB_DESKTOP_EXTERNAL_AGENT_MODE` | `off` | `off` / `prefer` / `fallback` |
+
+使用与注意：
+
+- 板子上需要有可用的 `python3`。没有 Python 时两条 agent 路径都起不来，会继续降级到纯 exec。
+- 端口 agent 默认监听 `0.0.0.0`，靠 token 校验连接。板子在共享网段时建议设 `WEB_DESKTOP_AUTO_PORT_AGENT_BIND=127.0.0.1` 收紧监听范围。
+- 一旦某个终端用 agent 后端建立，该终端会锁定这个后端，重连不再来回切换，避免"重连就被杀"的抖动。
+- agent 脚本按内容哈希命名，同版本复用同一个文件；异常退出可能在板子 `/tmp` 留下 `.webdesk_port_agent_*.py`、`.webdesk_port_agent.reg.*`，可手动删除。
+- 这些 agent 只是帮你拿到 shell，不提升权限：仍然是原 SSH 账号的权限范围。
 
 ## 串口调试与双向文件传输
 
